@@ -671,7 +671,7 @@ export function DashboardPage() {
       ) : null}
 
       <div className="grid gap-6 lg:grid-cols-3">
-        <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm md:p-8 lg:col-span-2">
+        <div className="flex flex-col rounded-2xl border border-slate-200 bg-white p-6 shadow-sm md:p-8 lg:col-span-2">
           <h2 className="text-base font-semibold text-slate-900">
             {daysBetweenYmd(periodRange.from, periodRange.to) > MONTHLY_AGG_THRESHOLD_DAYS
               ? 'Måned for måned'
@@ -687,7 +687,7 @@ export function DashboardPage() {
               Udgifter
             </span>
           </p>
-          <div className="mt-6 h-56 sm:h-64">
+          <div className="mt-6 h-56 sm:h-64 lg:h-auto lg:min-h-64 lg:flex-1">
             {loading ? (
               <div className="flex h-full items-center justify-center text-slate-400">
                 Indlæser…
@@ -697,7 +697,14 @@ export function DashboardPage() {
                 <BarChart data={foreningChartData} barGap={2}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
                   <XAxis dataKey="label" tick={{ fontSize: 10 }} stroke="#94a3b8" />
-                  <YAxis tick={{ fontSize: 10 }} stroke="#94a3b8" />
+                  <YAxis
+                    tick={{ fontSize: 10 }}
+                    stroke="#94a3b8"
+                    width={44}
+                    tickFormatter={(v: number) =>
+                      Math.abs(v) >= 1000 ? `${Math.round(v / 1000)}k` : String(v)
+                    }
+                  />
                   <Tooltip
                     cursor={{ fill: '#f1f5f9' }}
                     formatter={(value, name) => [
@@ -761,19 +768,23 @@ export function DashboardPage() {
                 to="/app/vouchers/scan"
                 className="rounded-xl bg-indigo-600 px-4 py-3 text-center text-sm font-semibold text-white hover:bg-indigo-700"
               >
-                + Upload bilag
+                + Bilag
               </Link>
               <Link
                 to={isForening ? '/app/income' : '/app/invoices/new'}
                 className="rounded-xl border border-slate-200 px-4 py-3 text-center text-sm font-semibold text-slate-900 hover:border-indigo-200"
               >
-                {isForening ? '+ Indtægt' : '+ Ny faktura'}
+                {isForening ? '+ Indtægt' : '+ Faktura'}
               </Link>
             </div>
             <p className="mt-4 text-xs text-slate-500">
               {voucherCount} bilag uploadet i alt
             </p>
           </div>
+        </div>
+      </div>
+
+      <div className={clsx('grid items-start gap-6', isForening && 'lg:grid-cols-2')}>
           {isForening ? (
             <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm md:p-8">
               <h2 className="text-sm font-semibold text-slate-900">Indtægter pr. type</h2>
@@ -917,7 +928,6 @@ export function DashboardPage() {
               </Link>
             </div>
           ) : null}
-        </div>
         </div>
       </div>
     </AppPageLayout>
