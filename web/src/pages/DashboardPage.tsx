@@ -2,8 +2,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import clsx from 'clsx'
 import {
-  Area,
-  AreaChart,
+  Bar,
+  BarChart,
   CartesianGrid,
   Cell,
   Pie,
@@ -100,12 +100,6 @@ function monthNameShort(ym: string): string {
   return raw.charAt(0).toUpperCase() + raw.slice(1)
 }
 
-function signedAmountClass(cents: number): string {
-  if (cents > 0) return 'text-emerald-600'
-  if (cents < 0) return 'text-rose-600'
-  return 'text-slate-700'
-}
-
 function invoiceMetrics(rows: Invoice[]) {
   const active = rows.filter((i) => i.status !== 'cancelled')
   let invoicedPos = 0
@@ -120,48 +114,6 @@ function invoiceMetrics(rows: Invoice[]) {
   return { invoicedPos, creditAbs, net }
 }
 
-/** Fire søjler: beløb pr. tidschunk i perioden (brutto, opdelt efter fortegn til spark). */
-function sparkFourParts(
-  rows: Invoice[],
-  from: string,
-  to: string,
-  mode: 'positive' | 'negative_abs',
-): number[] {
-  const totalDays = daysBetweenYmd(from, to) + 1
-  if (totalDays <= 0) return [0, 0, 0, 0]
-  const chunk = Math.max(1, Math.ceil(totalDays / 4))
-  const buckets = [0, 0, 0, 0]
-  for (const inv of rows) {
-    if (inv.status === 'cancelled') continue
-    const d = daysBetweenYmd(from, inv.issue_date)
-    if (d < 0 || d >= totalDays) continue
-    const b = Math.min(3, Math.floor(d / chunk))
-    const g = inv.gross_cents
-    if (mode === 'positive' && g > 0) buckets[b] += g
-    if (mode === 'negative_abs' && g < 0) buckets[b] += -g
-  }
-  return buckets
-}
-
-function MiniBars({ values, color }: { values: number[]; color: string }) {
-  const max = Math.max(...values, 1)
-  return (
-    <div className="flex h-8 w-10 shrink-0 items-end justify-center gap-0.5 md:h-12 md:w-14 md:gap-1">
-      {values.map((v, i) => (
-        <div
-          key={i}
-          className="w-1.5 rounded-sm transition-all md:w-2"
-          style={{
-            height: `${Math.max(10, (v / max) * 100)}%`,
-            backgroundColor: color,
-            opacity: 0.75 + (i / values.length) * 0.25,
-          }}
-        />
-      ))}
-    </div>
-  )
-}
-
 export function DashboardPage() {
   const { currentCompany, subscription, refresh } = useApp()
   const checkout = useStripeCheckoutLauncher()
@@ -170,7 +122,9 @@ export function DashboardPage() {
   const hasAccess = accessOk(currentCompany, subscription)
   const isForening = currentCompany?.entity_type === 'forening'
   const [invoices, setInvoices] = useState<Invoice[]>([])
-  const [openSentCents, setOpenSentCents] = useState(0)
+  const [overdue, setOverdue] = useState<{ count: number; cents: number }>({ count: 0, cents: 0 })
+  const [unpaidVoucherCount, setUnpaidVoucherCount] = useState(0)
+  const [uncategorizedVoucherCount, setUncategorizedVoucherCount] = useState(0)
   const [activity, setActivity] = useState<Activity[]>([])
   const [voucherCount, setVoucherCount] = useState(0)
   const [vouchers, setVouchers] = useState<VoucherLite[]>([])
@@ -202,7 +156,7 @@ export function DashboardPage() {
     void (async () => {
       setLoading(true)
       const { from, to } = copenhagenLastNDaysInclusive(INVOICE_FETCH_DAYS)
-      const [inv, openSent, act, vc, vouchAmt, incomes] = await Promise.all([
+      const [inv, openSent, act, vc, vouchAmt, incomes, unpaidV, uncatV] = await Promise.all([
         supabase
           .from('invoices')
           .select('*')
@@ -212,7 +166,7 @@ export function DashboardPage() {
           .order('issue_date', { ascending: true }),
         supabase
           .from('invoices')
-          .select('gross_cents')
+          .select('gross_cents, due_date')
           .eq('company_id', currentCompany.id)
           .eq('status', 'sent'),
         supabase
@@ -237,13 +191,29 @@ export function DashboardPage() {
           .eq('company_id', currentCompany.id)
           .gte('entry_date', from)
           .lte('entry_date', to),
+        supabase
+          .from('vouchers')
+          .select('id', { count: 'exact', head: true })
+          .eq('company_id', currentCompany.id)
+          .eq('payment_status', 'unpaid'),
+        supabase
+          .from('vouchers')
+          .select('id', { count: 'exact', head: true })
+          .eq('company_id', currentCompany.id)
+          .is('category', null),
       ])
       if (cancelled) return
       setInvoices(inv.data ?? [])
-      const openSum =
-        openSent.data?.reduce((s, r) => s + Number((r as { gross_cents: number }).gross_cents ?? 0), 0) ??
-        0
-      setOpenSentCents(openSum)
+      const todayYmd = copenhagenLastNDaysInclusive(1).to
+      const overdueRows = ((openSent.data ?? []) as { gross_cents: number; due_date: string }[]).filter(
+        (r) => r.due_date && r.due_date < todayYmd,
+      )
+      setOverdue({
+        count: overdueRows.length,
+        cents: overdueRows.reduce((s, r) => s + Number(r.gross_cents ?? 0), 0),
+      })
+      setUnpaidVoucherCount(unpaidV.count ?? 0)
+      setUncategorizedVoucherCount(uncatV.count ?? 0)
       setActivity(act.data ?? [])
       setVoucherCount(vc.count ?? 0)
       setVouchers((vouchAmt.data ?? []) as VoucherLite[])
@@ -348,21 +318,10 @@ export function DashboardPage() {
     return invoices.filter((i) => i.issue_date >= from && i.issue_date <= to)
   }, [invoices, periodRange])
 
-  const { invoicedPos, creditAbs, net } = useMemo(
+  const { net } = useMemo(
     () => invoiceMetrics(periodInvoices),
     [periodInvoices],
   )
-
-  const { positiveInvoiceCount, negativeInvoiceCount } = useMemo(() => {
-    let pos = 0
-    let neg = 0
-    for (const i of periodInvoices) {
-      if (i.status === 'cancelled') continue
-      if (i.gross_cents > 0) pos += 1
-      else if (i.gross_cents < 0) neg += 1
-    }
-    return { positiveInvoiceCount: pos, negativeInvoiceCount: neg }
-  }, [periodInvoices])
 
   const periodVouchers = useMemo(() => {
     const { from, to } = periodRange
@@ -382,7 +341,15 @@ export function DashboardPage() {
     () => periodVouchers.reduce((s, v) => s + v.gross_cents, 0),
     [periodVouchers],
   )
-  const resultCents = incomeCents - expenseCents
+  /** Forening: indtægtsposter. Virksomhed: fakturaer (netto efter kreditnotaer) + evt. indtægtsposter. */
+  const heroIncomeCents = isForening ? incomeCents : net + incomeCents
+  const heroLeftCents = heroIncomeCents - expenseCents
+  const spentPct =
+    heroIncomeCents > 0
+      ? Math.min(100, Math.max(0, (expenseCents / heroIncomeCents) * 100))
+      : expenseCents > 0
+        ? 100
+        : 0
 
   const incomeByKind = useMemo(() => {
     const map = new Map<IncomeKind, number>()
@@ -393,31 +360,6 @@ export function DashboardPage() {
       .map(([kind, value]) => ({ kind, value, label: INCOME_KIND_LABEL[kind] }))
       .sort((a, b) => b.value - a.value)
   }, [periodIncome])
-
-  /** Sparks for Indtægter / Udgifter / Resultat (4 chunks for periode). */
-  const foreningSparks = useMemo(() => {
-    const { from, to } = periodRange
-    const totalDays = daysBetweenYmd(from, to) + 1
-    const chunk = Math.max(1, Math.ceil(totalDays / 4))
-    const inc = [0, 0, 0, 0]
-    const exp = [0, 0, 0, 0]
-    const res = [0, 0, 0, 0]
-    for (const e of periodIncome) {
-      const d = daysBetweenYmd(from, e.entry_date)
-      if (d < 0 || d >= totalDays) continue
-      const b = Math.min(3, Math.floor(d / chunk))
-      inc[b] += e.amount_cents
-      res[b] += e.amount_cents
-    }
-    for (const v of periodVouchers) {
-      const d = daysBetweenYmd(from, v.expense_date)
-      if (d < 0 || d >= totalDays) continue
-      const b = Math.min(3, Math.floor(d / chunk))
-      exp[b] += v.gross_cents
-      res[b] -= v.gross_cents
-    }
-    return { inc, exp, res: res.map((v) => Math.abs(v)) }
-  }, [periodIncome, periodVouchers, periodRange])
 
   /** Linje-data til "Indtægter vs udgifter" for foreninger. Aggregerer pr. måned ved lange perioder. */
   const foreningChartData = useMemo(() => {
@@ -433,6 +375,13 @@ export function DashboardPage() {
       for (const e of periodIncome) {
         const k = e.entry_date.slice(0, 7)
         if (incomeMap.has(k)) incomeMap.set(k, (incomeMap.get(k) ?? 0) + e.amount_cents)
+      }
+      if (!isForening) {
+        for (const inv of periodInvoices) {
+          if (inv.status === 'cancelled') continue
+          const k = inv.issue_date.slice(0, 7)
+          if (incomeMap.has(k)) incomeMap.set(k, (incomeMap.get(k) ?? 0) + inv.gross_cents)
+        }
       }
       for (const v of periodVouchers) {
         const k = v.expense_date.slice(0, 7)
@@ -454,6 +403,14 @@ export function DashboardPage() {
         incomeMap.set(e.entry_date, (incomeMap.get(e.entry_date) ?? 0) + e.amount_cents)
       }
     }
+    if (!isForening) {
+      for (const inv of periodInvoices) {
+        if (inv.status === 'cancelled') continue
+        if (incomeMap.has(inv.issue_date)) {
+          incomeMap.set(inv.issue_date, (incomeMap.get(inv.issue_date) ?? 0) + inv.gross_cents)
+        }
+      }
+    }
     for (const v of periodVouchers) {
       if (expenseMap.has(v.expense_date)) {
         expenseMap.set(v.expense_date, (expenseMap.get(v.expense_date) ?? 0) + v.gross_cents)
@@ -465,69 +422,13 @@ export function DashboardPage() {
       indtaegter: (incomeMap.get(date) ?? 0) / 100,
       udgifter: (expenseMap.get(date) ?? 0) / 100,
     }))
-  }, [periodIncome, periodVouchers, periodRange])
+  }, [periodIncome, periodVouchers, periodInvoices, periodRange, isForening])
 
   const momsCalendarMonth = useMemo(() => {
     return invoices
       .filter((i) => i.issue_date.startsWith(ym) && i.status !== 'cancelled')
       .reduce((s, i) => s + i.vat_cents, 0)
   }, [invoices, ym])
-
-  const chartData = useMemo(() => {
-    const { from, to } = periodRange
-    const aggMonthly = daysBetweenYmd(from, to) > MONTHLY_AGG_THRESHOLD_DAYS
-    const map = new Map<string, number>()
-    if (aggMonthly) {
-      for (const key of eachYearMonthInRange(from, to)) map.set(key, 0)
-      for (const inv of periodInvoices) {
-        if (inv.status === 'cancelled') continue
-        const k = inv.issue_date.slice(0, 7)
-        if (!map.has(k)) continue
-        map.set(k, (map.get(k) ?? 0) + inv.gross_cents)
-      }
-      return [...map.entries()].map(([key, gross_cents]) => ({
-        date: key,
-        label: formatYearMonth(key),
-        brutto: gross_cents / 100,
-      }))
-    }
-    for (const key of eachCopenhagenYmdInRange(from, to)) map.set(key, 0)
-    for (const inv of periodInvoices) {
-      if (inv.status === 'cancelled') continue
-      const key = inv.issue_date
-      if (!map.has(key)) continue
-      map.set(key, (map.get(key) ?? 0) + inv.gross_cents)
-    }
-    return [...map.entries()].map(([date, gross_cents]) => ({
-      date,
-      label: formatDate(date),
-      brutto: gross_cents / 100,
-    }))
-  }, [periodInvoices, periodRange])
-
-  const sparks = useMemo(() => {
-    const { from, to } = periodRange
-    return {
-      inc: sparkFourParts(periodInvoices, from, to, 'positive'),
-      cred: sparkFourParts(periodInvoices, from, to, 'negative_abs'),
-    }
-  }, [periodInvoices, periodRange])
-
-  const netSpark = useMemo(() => {
-    const { from, to } = periodRange
-    const totalDays = daysBetweenYmd(from, to) + 1
-    if (totalDays <= 0) return [0, 0, 0, 0]
-    const chunk = Math.max(1, Math.ceil(totalDays / 4))
-    const buckets = [0, 0, 0, 0]
-    for (const inv of periodInvoices) {
-      if (inv.status === 'cancelled') continue
-      const d = daysBetweenYmd(from, inv.issue_date)
-      if (d < 0 || d >= totalDays) continue
-      const b = Math.min(3, Math.floor(d / chunk))
-      buckets[b] += inv.gross_cents
-    }
-    return buckets.map((v) => Math.abs(v))
-  }, [periodInvoices, periodRange])
 
   const monthTabLabel = monthNameShort(ym)
 
@@ -544,10 +445,6 @@ export function DashboardPage() {
       </div>
     )
   }
-
-  const emerald = '#059669'
-  const rose = '#e11d48'
-  const slateBar = '#64748b'
 
   return (
     <AppPageLayout maxWidth="full" className="space-y-6 md:space-y-8">
@@ -670,127 +567,85 @@ export function DashboardPage() {
           </div>
         ) : null}
 
-        <div className="w-full overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-          <div
-            className="h-1 bg-gradient-to-r from-indigo-600 via-indigo-500 to-violet-500"
-            aria-hidden
-          />
-          <div className="border-b border-slate-100 px-4 py-2 md:px-8 md:py-3.5">
-            <p
-              className="text-[11px] font-semibold uppercase leading-snug tracking-wide text-slate-500 md:text-xs"
-              title="Annullerede fakturaer indgår ikke i beregningen"
-            >
-              Nøgletal
-            </p>
+        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm md:p-8">
+          <div className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-slate-600">Tilbage · {periodLabel}</p>
+              <p
+                className={clsx(
+                  'mt-1 text-4xl font-extrabold tabular-nums tracking-tight md:text-6xl',
+                  heroLeftCents < 0 ? 'text-rose-600' : 'text-slate-900',
+                )}
+              >
+                {loading ? '…' : formatDkk(heroLeftCents)}
+              </p>
+              {!loading && heroIncomeCents > 0 ? (
+                <p
+                  className={clsx(
+                    'mt-2 text-sm font-semibold',
+                    heroLeftCents < 0 ? 'text-rose-700' : 'text-emerald-700',
+                  )}
+                >
+                  {heroLeftCents < 0
+                    ? 'Udgifterne er højere end indtægterne'
+                    : `Du har brugt ${Math.round(spentPct)} % af det, der er kommet ind`}
+                </p>
+              ) : null}
+            </div>
+            <div className="grid grid-cols-2 gap-3 lg:flex lg:gap-10">
+              <Link
+                to={isForening ? '/app/income' : '/app/invoices'}
+                className="rounded-xl border border-slate-200 p-4 transition hover:border-emerald-300 lg:border-0 lg:p-0"
+              >
+                <span className="flex items-center gap-2 text-sm text-slate-600">
+                  <span className="h-2.5 w-2.5 rounded-sm bg-emerald-600" aria-hidden />
+                  Indtægter
+                </span>
+                <span className="mt-1 block text-lg font-bold tabular-nums text-emerald-700 md:text-2xl lg:text-slate-900">
+                  {formatDkk(heroIncomeCents)}
+                </span>
+              </Link>
+              <Link
+                to="/app/vouchers"
+                className="rounded-xl border border-slate-200 p-4 transition hover:border-rose-300 lg:border-0 lg:p-0"
+              >
+                <span className="flex items-center gap-2 text-sm text-slate-600">
+                  <span className="h-2.5 w-2.5 rounded-sm bg-rose-600" aria-hidden />
+                  Udgifter
+                </span>
+                <span className="mt-1 block text-lg font-bold tabular-nums text-rose-700 md:text-2xl lg:text-slate-900">
+                  {formatDkk(expenseCents)}
+                </span>
+              </Link>
+            </div>
           </div>
-          <div className="grid divide-y divide-slate-100 md:grid-cols-3 md:divide-x md:divide-y-0">
-            {isForening ? (
-              <>
-                <div className="flex flex-col gap-1 px-4 py-2.5 md:gap-3 md:p-8">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-medium uppercase tracking-wide text-slate-500 md:text-xs">
-                      Indtægter
-                    </span>
-                    <MiniBars values={foreningSparks.inc} color={emerald} />
-                  </div>
-                  <div
-                    className={`text-lg font-bold tabular-nums leading-tight tracking-tight sm:text-xl md:text-3xl ${signedAmountClass(incomeCents)}`}
-                  >
-                    {formatDkk(incomeCents)}
-                  </div>
-                  <p className="text-[11px] text-slate-500 md:text-xs">
-                    Baseret på {periodIncome.length} {periodIncome.length === 1 ? 'indtægt' : 'indtægter'}
-                  </p>
-                </div>
-                <div className="flex flex-col gap-1 px-4 py-2.5 md:gap-3 md:p-8">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-medium uppercase tracking-wide text-slate-500 md:text-xs">
-                      Udgifter
-                    </span>
-                    <MiniBars values={foreningSparks.exp} color={rose} />
-                  </div>
-                  <div
-                    className={`text-lg font-bold tabular-nums leading-tight tracking-tight sm:text-xl md:text-3xl ${
-                      expenseCents > 0 ? 'text-rose-600' : 'text-slate-400'
-                    }`}
-                  >
-                    {formatDkk(expenseCents)}
-                  </div>
-                  <p className="text-[11px] text-slate-500 md:text-xs">
-                    Baseret på {periodVouchers.length} {periodVouchers.length === 1 ? 'bilag' : 'bilag'}
-                  </p>
-                </div>
-                <div className="flex flex-col gap-1 px-4 py-2.5 md:gap-3 md:p-8">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-medium uppercase tracking-wide text-slate-500 md:text-xs">
-                      Resultat
-                    </span>
-                    <MiniBars values={foreningSparks.res} color={slateBar} />
-                  </div>
-                  <div
-                    className={`text-lg font-bold tabular-nums leading-tight tracking-tight sm:text-xl md:text-3xl ${signedAmountClass(resultCents)}`}
-                  >
-                    {formatDkk(resultCents)}
-                  </div>
-                  <p className="text-[11px] text-slate-500 md:text-xs">
-                    Indtægter − udgifter
-                  </p>
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="flex flex-col gap-1 px-4 py-2.5 md:gap-3 md:p-8">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-medium uppercase tracking-wide text-slate-500 md:text-xs">
-                      Faktureret
-                    </span>
-                    <MiniBars values={sparks.inc} color={emerald} />
-                  </div>
-                  <div
-                    className={`text-lg font-bold tabular-nums leading-tight tracking-tight sm:text-xl md:text-3xl ${signedAmountClass(invoicedPos)}`}
-                  >
-                    {formatDkk(invoicedPos)}
-                  </div>
-                  <p className="text-[11px] text-slate-500 md:text-xs">
-                    {positiveInvoiceCount} {positiveInvoiceCount === 1 ? 'faktura' : 'fakturaer'}
-                  </p>
-                </div>
-                <div className="flex flex-col gap-1 px-4 py-2.5 md:gap-3 md:p-8">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-medium uppercase tracking-wide text-slate-500 md:text-xs">
-                      Kreditnotaer
-                    </span>
-                    <MiniBars values={sparks.cred} color={rose} />
-                  </div>
-                  <div
-                    className={`text-lg font-bold tabular-nums leading-tight tracking-tight sm:text-xl md:text-3xl ${
-                      creditAbs > 0 ? 'text-rose-600' : 'text-slate-400'
-                    }`}
-                  >
-                    {formatDkk(creditAbs)}
-                  </div>
-                  <p className="text-[11px] text-slate-500 md:text-xs">
-                    {negativeInvoiceCount} {negativeInvoiceCount === 1 ? 'kreditnota' : 'kreditnotaer'}
-                  </p>
-                </div>
-                <div className="flex flex-col gap-1 px-4 py-2.5 md:gap-3 md:p-8">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-medium uppercase tracking-wide text-slate-500 md:text-xs">
-                      Netto
-                    </span>
-                    <MiniBars values={netSpark} color={slateBar} />
-                  </div>
-                  <div
-                    className={`text-lg font-bold tabular-nums leading-tight tracking-tight sm:text-xl md:text-3xl ${signedAmountClass(net)}`}
-                  >
-                    {formatDkk(net)}
-                  </div>
-                  <p className="text-[11px] text-slate-500 md:text-xs">
-                    Faktureret − kreditnotaer
-                  </p>
-                </div>
-              </>
-            )}
+          <div className="mt-6">
+            <div
+              className="flex h-4 overflow-hidden rounded-full bg-emerald-100 md:h-5"
+              role="img"
+              aria-label={`Udgifter udgør ${Math.round(spentPct)} % af indtægterne`}
+            >
+              <div className="bg-rose-600" style={{ width: `${spentPct}%` }} />
+              <div className="bg-emerald-600" style={{ width: `${100 - spentPct}%` }} />
+            </div>
+            <div className="mt-2 flex justify-between text-xs text-slate-600 md:text-sm">
+              <span>Udgifter {Math.round(spentPct)} %</span>
+              <span>Tilbage {Math.round(100 - spentPct)} %</span>
+            </div>
+          </div>
+          <div className="mt-5 grid grid-cols-2 gap-3 sm:hidden">
+            <Link
+              to="/app/vouchers/scan"
+              className="rounded-xl bg-slate-900 px-4 py-3 text-center text-sm font-semibold text-white"
+            >
+              + Bilag
+            </Link>
+            <Link
+              to={isForening ? '/app/income' : '/app/invoices/new'}
+              className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-center text-sm font-semibold text-slate-900"
+            >
+              {isForening ? '+ Indtægt' : '+ Faktura'}
+            </Link>
           </div>
         </div>
       </section>
@@ -815,178 +670,110 @@ export function DashboardPage() {
         </div>
       ) : null}
 
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        {isForening ? (
-          <>
-            <DashTile
-              to="/app/income"
-              title="Indtægter"
-              subtitle="Poster i valgt periode"
-              value={String(periodIncome.length)}
-              valueClass="text-slate-900"
-              scope="periode"
-            />
-            <DashTile
-              to="/app/vouchers"
-              title="Udgifter"
-              subtitle="Bilag i valgt periode"
-              value={String(periodVouchers.length)}
-              valueClass="text-slate-900"
-              scope="periode"
-            />
-            <DashTile
-              to="/app/income"
-              title="Indtægter"
-              subtitle="Sum i valgt periode"
-              value={formatDkk(incomeCents)}
-              valueClass={signedAmountClass(incomeCents)}
-              scope="periode"
-            />
-            <DashTile
-              to="/app/vouchers"
-              title="Bilag"
-              subtitle="Uploadet i alt"
-              value={String(voucherCount)}
-              valueClass="text-slate-900"
-              scope="total"
-            />
-          </>
-        ) : (
-          <>
-            <DashTile
-              to="/app/invoices"
-              title="Til gode"
-              subtitle="Sendt, ikke betalt"
-              value={formatDkk(openSentCents)}
-              valueClass={signedAmountClass(openSentCents)}
-              scope="total"
-            />
-            <DashTile
-              to="/app/vat"
-              title="Moms"
-              subtitle="Fakturaer i indeværende måned"
-              value={formatDkk(momsCalendarMonth)}
-              valueClass={momsCalendarMonth > 0 ? 'text-rose-600' : momsCalendarMonth < 0 ? 'text-emerald-600' : 'text-slate-700'}
-              scope="måned"
-            />
-            <DashTile
-              to="/app/invoices"
-              title="Fakturaer"
-              subtitle="I valgt periode"
-              value={String(periodInvoices.filter((i) => i.status !== 'cancelled').length)}
-              valueClass="text-slate-900"
-              scope="periode"
-            />
-            <DashTile
-              to="/app/vouchers"
-              title="Bilag"
-              subtitle="Uploadet i alt"
-              value={String(voucherCount)}
-              valueClass="text-slate-900"
-              scope="total"
-            />
-          </>
-        )}
-      </div>
-
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm md:p-8 lg:col-span-2">
-          <h2 className="text-sm font-semibold text-slate-900">
-            {(() => {
-              const granularity =
-                daysBetweenYmd(periodRange.from, periodRange.to) > MONTHLY_AGG_THRESHOLD_DAYS
-                  ? 'pr. måned'
-                  : 'pr. dag'
-              return isForening
-                ? `Indtægter vs udgifter ${granularity} (${periodLabel})`
-                : `Brutto ${granularity} (${periodLabel})`
-            })()}
+          <h2 className="text-base font-semibold text-slate-900">
+            {daysBetweenYmd(periodRange.from, periodRange.to) > MONTHLY_AGG_THRESHOLD_DAYS
+              ? 'Måned for måned'
+              : 'Dag for dag'}
           </h2>
-          <p className="mt-1 text-xs text-slate-500">
-            {isForening
-              ? 'Grøn = indtægter, rosa = udgifter.'
-              : 'Inkl. kreditnotaer (negative dage trækker fra)'}
+          <p className="mt-1 flex items-center gap-4 text-xs text-slate-600">
+            <span className="flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-sm bg-emerald-600" aria-hidden />
+              Indtægter
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-sm bg-rose-600" aria-hidden />
+              Udgifter
+            </span>
           </p>
           <div className="mt-6 h-56 sm:h-64">
             {loading ? (
               <div className="flex h-full items-center justify-center text-slate-400">
                 Indlæser…
               </div>
-            ) : isForening ? (
+            ) : (
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={foreningChartData}>
-                  <defs>
-                    <linearGradient id="foreningIncome" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#059669" stopOpacity={0.32} />
-                      <stop offset="100%" stopColor="#059669" stopOpacity={0} />
-                    </linearGradient>
-                    <linearGradient id="foreningExpense" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#e11d48" stopOpacity={0.28} />
-                      <stop offset="100%" stopColor="#e11d48" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <BarChart data={foreningChartData} barGap={2}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
                   <XAxis dataKey="label" tick={{ fontSize: 10 }} stroke="#94a3b8" />
                   <YAxis tick={{ fontSize: 10 }} stroke="#94a3b8" />
                   <Tooltip
+                    cursor={{ fill: '#f1f5f9' }}
                     formatter={(value, name) => [
                       formatDkk(Math.round((typeof value === 'number' ? value : 0) * 100)),
                       name === 'indtaegter' ? 'Indtægter' : 'Udgifter',
                     ]}
                   />
-                  <Area
-                    type="monotone"
-                    dataKey="indtaegter"
-                    stroke="#059669"
-                    fill="url(#foreningIncome)"
-                    strokeWidth={2}
-                    isAnimationActive={false}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="udgifter"
-                    stroke="#e11d48"
-                    fill="url(#foreningExpense)"
-                    strokeWidth={2}
-                    isAnimationActive={false}
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            ) : (
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={chartData}>
-                  <defs>
-                    <linearGradient id="bilagoDashArea" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#4f46e5" stopOpacity={0.28} />
-                      <stop offset="100%" stopColor="#4f46e5" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                  <XAxis dataKey="label" tick={{ fontSize: 10 }} stroke="#94a3b8" />
-                  <YAxis tick={{ fontSize: 10 }} stroke="#94a3b8" />
-                  <Tooltip
-                    formatter={(value) => [
-                      formatDkk(
-                        Math.round((typeof value === 'number' ? value : 0) * 100),
-                      ),
-                      'Brutto',
-                    ]}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="brutto"
-                    stroke="#4338ca"
-                    fill="url(#bilagoDashArea)"
-                    strokeWidth={2}
-                    isAnimationActive={false}
-                  />
-                </AreaChart>
+                  <Bar dataKey="indtaegter" fill="#059669" radius={[4, 4, 0, 0]} isAnimationActive={false} />
+                  <Bar dataKey="udgifter" fill="#e11d48" radius={[4, 4, 0, 0]} isAnimationActive={false} />
+                </BarChart>
               </ResponsiveContainer>
             )}
           </div>
         </div>
 
         <div className="space-y-6">
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm md:p-8">
+            <h2 className="text-base font-semibold text-slate-900">Kræver din handling</h2>
+            <div className="mt-4 space-y-2.5">
+              {overdue.count > 0 ? (
+                <ActionRow
+                  to="/app/invoices"
+                  tone="orange"
+                  label={`${overdue.count} ${overdue.count === 1 ? 'faktura er forfalden' : 'fakturaer er forfaldne'}`}
+                  detail={formatDkk(overdue.cents)}
+                />
+              ) : null}
+              {unpaidVoucherCount > 0 ? (
+                <ActionRow
+                  to="/app/vouchers"
+                  tone="rose"
+                  label={`${unpaidVoucherCount} ${unpaidVoucherCount === 1 ? 'regning er ikke betalt' : 'regninger er ikke betalt'}`}
+                />
+              ) : null}
+              {uncategorizedVoucherCount > 0 ? (
+                <ActionRow
+                  to="/app/vouchers"
+                  tone="indigo"
+                  label={`${uncategorizedVoucherCount} bilag mangler kategori`}
+                />
+              ) : null}
+              {!isForening && momsCalendarMonth !== 0 ? (
+                <ActionRow
+                  to="/app/vat"
+                  tone="slate"
+                  label="Moms af fakturaer denne måned"
+                  detail={formatDkk(momsCalendarMonth)}
+                />
+              ) : null}
+              {!loading &&
+              overdue.count === 0 &&
+              unpaidVoucherCount === 0 &&
+              uncategorizedVoucherCount === 0 ? (
+                <p className="rounded-xl bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
+                  Alt er på plads lige nu.
+                </p>
+              ) : null}
+            </div>
+            <div className="mt-5 hidden gap-2.5 sm:grid sm:grid-cols-2">
+              <Link
+                to="/app/vouchers/scan"
+                className="rounded-xl bg-indigo-600 px-4 py-3 text-center text-sm font-semibold text-white hover:bg-indigo-700"
+              >
+                + Upload bilag
+              </Link>
+              <Link
+                to={isForening ? '/app/income' : '/app/invoices/new'}
+                className="rounded-xl border border-slate-200 px-4 py-3 text-center text-sm font-semibold text-slate-900 hover:border-indigo-200"
+              >
+                {isForening ? '+ Indtægt' : '+ Ny faktura'}
+              </Link>
+            </div>
+            <p className="mt-4 text-xs text-slate-500">
+              {voucherCount} bilag uploadet i alt
+            </p>
+          </div>
           {isForening ? (
             <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm md:p-8">
               <h2 className="text-sm font-semibold text-slate-900">Indtægter pr. type</h2>
@@ -1137,47 +924,37 @@ export function DashboardPage() {
   )
 }
 
-function DashTile({
+const ACTION_TONE: Record<'orange' | 'rose' | 'indigo' | 'slate', string> = {
+  orange: 'bg-orange-50 text-orange-900 hover:bg-orange-100',
+  rose: 'bg-rose-50 text-rose-900 hover:bg-rose-100',
+  indigo: 'bg-indigo-50 text-indigo-900 hover:bg-indigo-100',
+  slate: 'bg-slate-100 text-slate-900 hover:bg-slate-200',
+}
+
+function ActionRow({
   to,
-  title,
-  subtitle,
-  value,
-  valueClass,
-  scope,
+  tone,
+  label,
+  detail,
 }: {
   to: string
-  title: string
-  subtitle: string
-  value: string
-  valueClass: string
-  scope: 'periode' | 'total' | 'måned'
+  tone: keyof typeof ACTION_TONE
+  label: string
+  detail?: string
 }) {
-  const scopeStyle =
-    scope === 'periode'
-      ? 'bg-indigo-50 text-indigo-700 ring-1 ring-inset ring-indigo-100'
-      : scope === 'måned'
-        ? 'bg-amber-50 text-amber-800 ring-1 ring-inset ring-amber-100'
-        : 'bg-slate-100 text-slate-600 ring-1 ring-inset ring-slate-200'
-  const scopeLabel =
-    scope === 'periode' ? 'Periode' : scope === 'måned' ? 'Denne måned' : 'Total'
   return (
     <Link
       to={to}
-      className="group flex min-h-[8.5rem] flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition active:scale-[0.99] hover:border-indigo-200 hover:shadow-md md:min-h-[9rem] md:p-6"
+      className={clsx(
+        'flex min-h-[48px] items-center justify-between gap-3 rounded-xl px-4 py-3 text-sm font-semibold transition',
+        ACTION_TONE[tone],
+      )}
     >
-      <div className="flex items-start justify-between gap-1">
-        <span className="text-sm font-semibold text-slate-900">{title}</span>
-        <span className="text-slate-300 group-hover:text-indigo-600">›</span>
-      </div>
-      <div className="mt-1.5 flex flex-col items-start gap-1.5">
-        <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${scopeStyle}`}>
-          {scopeLabel}
-        </span>
-        <span className="text-xs leading-relaxed text-slate-500">{subtitle}</span>
-      </div>
-      <div className={`mt-4 text-lg font-bold tabular-nums leading-tight md:text-xl ${valueClass}`}>
-        {value}
-      </div>
+      <span>{label}</span>
+      <span className="flex shrink-0 items-center gap-2 tabular-nums">
+        {detail ? <span className="font-medium">{detail}</span> : null}
+        <span aria-hidden>›</span>
+      </span>
     </Link>
   )
 }
