@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { supabase } from '@/lib/supabase'
 import { useApp } from '@/context/AppProvider'
 import {
+  companyNameHint,
   cvrValidationHint,
+  requiredCvrHint,
   isPostgresUniqueViolation,
   normalizeCvrDigits,
 } from '@/lib/cvr'
@@ -45,7 +47,11 @@ export function SettingsGeneralPage() {
     setMessage(null)
     setSaveError(null)
     const cvrDigits = normalizeCvrDigits(cvr)
-    const hint = cvrValidationHint(cvrDigits, cvr.trim().length > 0)
+    // Har virksomheden et CVR, må det ikke fjernes igen. Ældre virksomheder uden CVR kan stadig gemme.
+    const hint =
+      (currentCompany.cvr
+        ? requiredCvrHint(cvrDigits)
+        : cvrValidationHint(cvrDigits, cvr.trim().length > 0)) ?? companyNameHint(name)
     if (hint) {
       setSaveError(hint)
       setSaving(false)
