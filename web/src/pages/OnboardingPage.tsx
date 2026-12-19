@@ -7,10 +7,13 @@ import { LoadingCentered } from '@/components/LoadingIndicator'
 import { startStripeCheckout } from '@/lib/edge'
 import { CheckoutResultNotice } from '@/components/CheckoutResultNotice'
 import {
-  cvrValidationHint,
+  companyNameHint,
   isPostgresUniqueViolation,
   normalizeCvrDigits,
+  requiredCvrHint,
 } from '@/lib/cvr'
+
+type CvrLookupStatus = 'idle' | 'loading' | 'found' | 'notfound' | 'error'
 
 export function OnboardingPage() {
   const {
@@ -32,25 +35,37 @@ export function OnboardingPage() {
   const [entityType, setEntityType] = useState<EntityType>('virksomhed')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [cvrLoading, setCvrLoading] = useState(false)
-  async function handleCvrLookup() {
-    if (!cvr) return
-    setCvrLoading(true)
-    setError(null)
-    try {
-      const digits = normalizeCvrDigits(cvr)
-      const data = await lookupCVR(digits ?? cvr)
-      if (data && data.name) {
-        setName(data.name)
-        setEntityType(detectEntityTypeFromCvr(data))
-      } else {
-        setError('Ingen virksomhed fundet på dette CVR')
-      }
-    } catch {
-      setError('CVR slå-op fejlede')
+  const [cvrStatus, setCvrStatus] = useState<CvrLookupStatus>('idle')
+  const cvrDigits = normalizeCvrDigits(cvr)
+
+  /* Slå automatisk op i CVR-registret når der er indtastet 8 cifre, og udfyld navn og type. */
+  useEffect(() => {
+    if (!cvrDigits || cvrDigits.length !== 8) {
+      setCvrStatus('idle')
+      return
     }
-    setCvrLoading(false)
-  }
+    let cancelled = false
+    setCvrStatus('loading')
+    setError(null)
+    lookupCVR(cvrDigits)
+      .then((data) => {
+        if (cancelled) return
+        if (data && data.name) {
+          setName(data.name)
+          setEntityType(detectEntityTypeFromCvr(data))
+          setCvrStatus('found')
+        } else {
+          setCvrStatus('notfound')
+        }
+      })
+      .catch(() => {
+        // Opslags-API'en er nede eller rate-limited: lad brugeren skrive navnet selv.
+        if (!cancelled) setCvrStatus('error')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [cvrDigits])
 
   useEffect(() => {
     if (checkoutResult === 'success') {
@@ -92,8 +107,11 @@ export function OnboardingPage() {
     if (!user) return
     setBusy(true)
     setError(null)
-    const cvrDigits = normalizeCvrDigits(cvr)
-    const hint = cvrValidationHint(cvrDigits, cvr.trim().length > 0)
+    const hint =
+      requiredCvrHint(cvrDigits) ??
+      (cvrStatus === 'loading' ? 'Vent et øjeblik, vi slår CVR op…' : null) ??
+      (cvrStatus === 'notfound' ? 'Vi kan ikke finde en virksomhed med dette CVR.' : null) ??
+      companyNameHint(name)
     if (hint) {
       setError(hint)
       setBusy(false)
@@ -162,6 +180,34 @@ export function OnboardingPage() {
         >
           <h2 className="text-lg font-medium text-slate-900">Virksomhed</h2>
           <div>
+            <label className="text-sm font-medium text-slate-700" htmlFor="cvr">
+              CVR
+            </label>
+            <input
+              id="cvr"
+              required
+              className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+              value={cvr}
+              onChange={(e) => setCvr(e.target.value)}
+              placeholder="12345678"
+              inputMode="numeric"
+              autoComplete="off"
+            />
+            {cvrStatus === 'loading' ? (
+              <p className="mt-1 text-xs text-slate-500">Slår op i CVR-registret…</p>
+            ) : cvrStatus === 'found' ? (
+              <p className="mt-1 text-xs text-emerald-700">Fundet i CVR-registret.</p>
+            ) : cvrStatus === 'notfound' ? (
+              <p className="mt-1 text-xs text-red-600">
+                Vi kan ikke finde en virksomhed med dette CVR.
+              </p>
+            ) : cvrStatus === 'error' ? (
+              <p className="mt-1 text-xs text-amber-700">
+                CVR-opslag fejlede. Skriv virksomhedens navn selv.
+              </p>
+            ) : null}
+          </div>
+          <div>
             <label className="text-sm font-medium text-slate-700" htmlFor="cname">
               Navn
             </label>
@@ -171,33 +217,9 @@ export function OnboardingPage() {
               className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Fx Mit ApS"
+              placeholder="Udfyldes automatisk fra CVR"
+              readOnly={cvrStatus === 'found'}
             />
-          </div>
-          <div>
-            <label className="text-sm font-medium text-slate-700" htmlFor="cvr">
-              CVR (valgfrit)
-            </label>
-            <div className="flex gap-2 mt-1">
-              <input
-                id="cvr"
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
-                value={cvr}
-                onChange={(e) => setCvr(e.target.value)}
-                placeholder="12345678"
-                inputMode="numeric"
-                autoComplete="off"
-              />
-              <button
-                type="button"
-                className="rounded-lg bg-slate-200 px-2 py-2 text-xs font-medium text-slate-700 hover:bg-slate-300 disabled:opacity-60 whitespace-nowrap"
-                onClick={handleCvrLookup}
-                disabled={!cvr || cvrLoading}
-                title="Slå virksomhed op via CVR"
-              >
-                {cvrLoading ? 'Søger…' : 'Slå op'}
-              </button>
-            </div>
           </div>
           <fieldset>
             <legend className="text-sm font-medium text-slate-700">Type</legend>
@@ -253,7 +275,7 @@ export function OnboardingPage() {
           {error ? <p className="text-sm text-red-600">{error}</p> : null}
           <button
             type="submit"
-            disabled={busy}
+            disabled={busy || cvrStatus === 'loading' || cvrStatus === 'notfound'}
             className="w-full rounded-lg bg-indigo-600 py-2.5 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-60"
           >
             {busy ? 'Gemmer…' : 'Opret virksomhed'}
