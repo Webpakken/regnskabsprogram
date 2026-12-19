@@ -2,6 +2,10 @@
 -- Eksisterende virksomheder uden CVR påvirkes ikke (ingen NOT NULL på kolonnen).
 -- Pladsholder-listen holdes i sync med companyNameHint i web/src/lib/cvr.ts.
 
+-- Den gamle 2-arg version (fra 20260426100000) ligger stadig i databasen og kan kaldes
+-- af authenticated uden CVR-krav. Fjern den, så der kun er én vej ind.
+drop function if exists public.create_company_with_owner(text, text);
+
 create or replace function public.create_company_with_owner(
   p_name text,
   p_cvr text default null,
